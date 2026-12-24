@@ -13,7 +13,8 @@ runs:
     - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/gosum-audit-cache
-        key: gosum-audit-${{ hashFiles('**/go.sum', '**/go.work.sum') }}
+        # A new key each run, because a cache is never saved again under a key it already has.
+        key: gosum-audit-${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: gosum-audit-
     # Your job's Go settings are for your project, not for building this tool.
     - shell: bash
@@ -22,6 +23,8 @@ runs:
         GOTOOLCHAIN: auto
         GOFLAGS: ""
         GOWORK: "off"
+        GOOS: ""
+        GOARCH: ""
       run: go build -o "$RUNNER_TEMP/gosum-audit/" .
     - shell: bash
       env:

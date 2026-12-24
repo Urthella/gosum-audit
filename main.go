@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
+	"unicode"
 )
 
 func main() {
@@ -22,7 +24,7 @@ func main() {
 	if len(files) == 0 {
 		files = []string{"go.sum"}
 	}
-	private, err := settings()
+	private, host, err := settings()
 	if err == nil && *cache == "" {
 		*cache, err = os.UserCacheDir()
 		*cache = filepath.Join(*cache, "gosum-audit")
@@ -31,23 +33,28 @@ func main() {
 		fmt.Fprintln(os.Stderr, "gosum-audit:", err)
 		os.Exit(2)
 	}
-	sumGolangOrg.cache = *cache
-	os.Exit(run(&sumGolangOrg, private, files, os.Stdout, os.Stderr))
+	db := &database{url: "https://" + host, keys: sumGolangOrgKeys, cache: *cache, pause: time.Second}
+	os.Exit(run(db, private, files, os.Stdout, os.Stderr))
 }
 
 // settings asks the go command, because "go env -w" keeps settings outside the environment, and a private
 // module's name must not be sent to a public server.
-func settings() (private string, err error) {
-	out, err := exec.Command("go", "env", "GONOSUMDB", "GOSUMDB").Output()
+func settings() (private, host string, err error) {
+	cmd := exec.Command("go", "env", "GOPRIVATE", "GONOSUMDB", "GOSUMDB")
+	cmd.Stderr = os.Stderr
+	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("could not read the Go settings: %v", err)
+		return "", "", fmt.Errorf("could not read the Go settings: %v", err)
 	}
-	private, db, _ := strings.Cut(strings.ReplaceAll(string(out), "\r", ""), "\n")
-	db = strings.TrimSpace(db)
-	if db != "sum.golang.org" && db != "sum.golang.google.cn" { // two addresses of one database
-		return "", fmt.Errorf("GOSUMDB is %q, and this tool only knows sum.golang.org", db)
+	return parseSettings(string(out))
+}
+
+func parseSettings(out string) (private, host string, err error) {
+	f := strings.Split(strings.ReplaceAll(out, "\r", ""), "\n")
+	if len(f) < 3 || f[2] != "sum.golang.org" && f[2] != "sum.golang.google.cn" { // two addresses of one database
+		return "", "", fmt.Errorf("the Go settings are %q, and this tool only knows GOSUMDB=sum.golang.org", f)
 	}
-	return private, nil
+	return f[0] + "," + f[1], f[2], nil // the go command asks about GOPRIVATE modules when GONOSUMDB leaves them out
 }
 
 func run(db *database, private string, files []string, stdout, stderr io.Writer) int {
@@ -55,7 +62,8 @@ func run(db *database, private string, files []string, stdout, stderr io.Writer)
 	for _, file := range files {
 		results, err := auditFile(db, private, file)
 		if err != nil {
-			fmt.Fprintf(stderr, "gosum-audit: %s: %v\n", file, err)
+			fmt.Fprintf(stderr, "gosum-audit: %s: %s\n", file, plain(err.Error()))
+			fmt.Fprintf(stderr, "If this keeps happening, a file in the cache may be broken: %s\n", db.cache)
 			return 2
 		}
 		if report(stdout, file, results) {
@@ -63,6 +71,17 @@ func run(db *database, private string, files []string, stdout, stderr io.Writer)
 		}
 	}
 	return code
+}
+
+// plain keeps text that may come from the server from controlling a terminal or giving GitHub Actions a command.
+func plain(text string) string {
+	text = strings.Map(func(r rune) rune {
+		if r != '\n' && !unicode.IsPrint(r) {
+			return '?'
+		}
+		return r
+	}, strings.TrimSpace(text))
+	return strings.ReplaceAll(strings.ReplaceAll(text, "##[", "## ["), "\n", "\n| ")
 }
 
 func auditFile(db *database, private, file string) ([]result, error) {

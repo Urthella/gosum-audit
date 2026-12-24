@@ -7,7 +7,13 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -23,6 +29,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./
+        env: # what a project that builds for another system may have set
+          GOOS: windows
+          GOFLAGS: -mod=vendor
       - run: |
           set +e
           "$RUNNER_TEMP/gosum-audit/gosum-audit" -cache "$RUNNER_TEMP/gosum-audit-cache" go.sum testdata/changed.sum
