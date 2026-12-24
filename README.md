@@ -6,7 +6,7 @@ fails when a hash is not the one the rest of the world has.
 A `go.sum` in a pull request is hundreds of hashes that nobody reads. The go command compares a download with the
 line in `go.sum`, and asks the checksum database only when the line is not there yet. So once a wrong hash is in the
 file, nothing asks about it again. That happens when a line was written with the database turned off
-(`GOSUMDB=off`, `GONOSUMDB`, `GOFLAGS=-insecure`), behind a proxy that serves something else, or by hand.
+(`GOSUMDB=off`, or a `GONOSUMDB` that covers too much), often behind a proxy that serves something else, or by hand.
 
 ```
 $ gosum-audit
