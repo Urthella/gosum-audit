@@ -17,6 +17,17 @@ jobs:
       - run: go vet ./...
       - run: go test -race ./...
 
+  # The action and the real database: this project's own go.sum should pass, and a changed one should fail.
+  action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./
+      - run: |
+          set +e
+          "$RUNNER_TEMP/gosum-audit/gosum-audit" -cache "$RUNNER_TEMP/gosum-audit-cache" go.sum testdata/changed.sum
+          test $? -eq 1
+
   nix:
     runs-on: ubuntu-latest
     steps:

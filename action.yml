@@ -1,0 +1,32 @@
+name: gosum-audit
+description: Fails when a line of your go.sum is not what the Go checksum database has
+branding:
+  icon: check-square
+  color: blue
+inputs:
+  files:
+    description: The go.sum files to check, one per line
+    default: go.sum
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/gosum-audit-cache
+        key: gosum-audit-${{ hashFiles('**/go.sum', '**/go.work.sum') }}
+        restore-keys: gosum-audit-
+    # Your job's Go settings are for your project, not for building this tool.
+    - shell: bash
+      working-directory: ${{ github.action_path }}
+      env:
+        GOTOOLCHAIN: auto
+        GOFLAGS: ""
+        GOWORK: "off"
+      run: go build -o "$RUNNER_TEMP/gosum-audit/" .
+    - shell: bash
+      env:
+        FILES: ${{ inputs.files }}
+      run: |
+        set -f
+        IFS=$'\n'
+        "$RUNNER_TEMP/gosum-audit/gosum-audit" -cache "$RUNNER_TEMP/gosum-audit-cache" -- $FILES

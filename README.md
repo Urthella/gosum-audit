@@ -26,6 +26,21 @@ gosum-audit go.sum go.work.sum   # or the files you name
 
 It needs the go command on the PATH, to read your settings.
 
+As a GitHub Action, in a job that has Go (GitHub's own runners do):
+
+```yaml
+- uses: actions/checkout@v7
+- uses: Urthella/gosum-audit@main
+  env:
+    GOPRIVATE: github.com/your-org/*   # only if you have private modules
+  with:
+    files: |
+      go.sum
+      tools/go.sum
+```
+
+It keeps the cache between runs with `actions/cache`.
+
 | Result | Meaning | Fails |
 |---|---|---|
 | match | the database has this hash | no |
