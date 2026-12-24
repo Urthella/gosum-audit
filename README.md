@@ -46,7 +46,7 @@ It keeps the cache with `actions/cache` after each run that passes.
 | match | the database has this hash | no |
 | mismatch | the database has another hash | **yes** |
 | missing | the database does not have this module version, or not this hash of it | **yes** |
-| unknown | a hash the go command ignores: not `h1:`, or the empty `go.mod` that an old Go bug wrote. `go mod tidy` removes it | **yes** |
+| unknown | a hash the go command ignores: not `h1:`, or the empty `go.mod` that an old Go bug wrote | **yes** |
 | private | the module matches `GOPRIVATE` or `GONOSUMDB`, and its name is not sent. Go's own toolchains are always checked | no |
 
 Exit codes: 0 every line matches or is private, 1 some line fails, 2 it could not tell: the file is broken, the
