@@ -6,7 +6,7 @@ fails when a hash is not the one the rest of the world has.
 A `go.sum` in a pull request is hundreds of hashes that nobody reads. The go command compares a download with the
 line in `go.sum`, and asks the checksum database only when the line is not there yet. So once a wrong hash is in the
 file, nothing asks about it again. That happens when a line was written with the database turned off
-(`GOSUMDB=off`, `GONOSUMDB`, `GOFLAGS=-insecure`), behind a proxy that serves something else, or by hand.
+(`GOSUMDB=off`, or a `GONOSUMDB` that covers too much), often behind a proxy that serves something else, or by hand.
 
 ```
 $ gosum-audit
@@ -24,15 +24,30 @@ gosum-audit                      # go.sum in this folder
 gosum-audit go.sum go.work.sum   # or the files you name
 ```
 
-It needs the go command on the PATH, to read your settings.
+It needs Go 1.27 or newer, and the go command on the PATH to read your settings.
+
+As a GitHub Action, in a job that has Go (GitHub's own runners do):
+
+```yaml
+- uses: actions/checkout@v7
+- uses: Urthella/gosum-audit@main
+  env:
+    GOPRIVATE: github.com/your-org/*   # only if you have private modules
+  with:
+    files: |
+      go.sum
+      tools/go.sum
+```
+
+It keeps the cache with `actions/cache` after each run that passes.
 
 | Result | Meaning | Fails |
 |---|---|---|
 | match | the database has this hash | no |
 | mismatch | the database has another hash | **yes** |
 | missing | the database does not have this module version, or not this hash of it | **yes** |
-| unknown | not an `h1:` hash, which the go command ignores | **yes** |
-| private | the module matches `GOPRIVATE` or `GONOSUMDB`, and its name is not sent | no |
+| unknown | a hash the go command ignores: not `h1:`, or the empty `go.mod` that an old Go bug wrote | **yes** |
+| private | the module matches `GOPRIVATE` or `GONOSUMDB`, and its name is not sent. Go's own toolchains are always checked | no |
 
 Exit codes: 0 every line matches or is private, 1 some line fails, 2 it could not tell: the file is broken, the
 database could not be reached, or its answer did not check out.
@@ -42,12 +57,16 @@ name of every other module is sent to sum.golang.org.
 
 ## How far it trusts the database
 
-Not on its word. Each answer is checked with Go's own client,
-[golang.org/x/mod/sumdb](https://pkg.go.dev/golang.org/x/mod/sumdb): the signature on the tree, the proof that the
-record is in it, and that the tree only grew since the last run. The key is the one built into the go command.
+Not on its word. Each hash it gives is checked with Go's own client,
+[golang.org/x/mod/sumdb](https://pkg.go.dev/golang.org/x/mod/sumdb): the signatures on the tree, the proof that the
+record is in it, and that the tree only grew since the last run. The keys are the two built into the go command:
+Ed25519 and, against quantum computers, ML-DSA-44. As in Go 1.27.5, both signatures must be there.
+
+"Missing" is the exception: the database answers 404, and nothing signs that.
 
 Answers are kept in your user cache folder (`-cache` names another one), and are checked again when they are read.
-The newest signed tree is kept there too, so a database that later shows a different history is caught.
+The newest signed tree is kept there too, so a database that later shows a different history is caught. If a file there
+breaks, the tool stops with exit code 2 and names the folder: delete it.
 
 ## On real files
 
@@ -71,7 +90,7 @@ Checked on 2026-12-24, on one laptop. All lines matched.
 ## Limits
 
 - A match means that you have the same bytes as everyone else. It does not mean they are safe.
-- Only sum.golang.org. With another `GOSUMDB`, or `off`, it stops with exit code 2.
+- Only sum.golang.org, or its other address sum.golang.google.cn. With another `GOSUMDB`, or `off`, it stops with exit code 2.
 - It does not look for modules that are missing from `go.sum`. `go mod tidy -diff` does.
 - Two runs at the same moment with one cache folder can keep the older of two trees.
 

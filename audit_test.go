@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -48,15 +51,13 @@ func serveAs(t *testing.T, signer, verifier string, wrap func(http.Handler) http
 	}
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
-	return &database{url: server.URL, key: verifier, cache: t.TempDir()}
+	return &database{url: server.URL, keys: []string{verifier}, cache: t.TempDir()}
 }
 
 func check(t *testing.T, db *database, private, gosum string) (code int, stdout, stderr string) {
 	t.Helper()
 	file := filepath.Join(t.TempDir(), "go.sum")
-	if err := os.WriteFile(file, []byte(gosum), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	write(t, file, gosum)
 	var out, errs bytes.Buffer
 	code = run(db, private, []string{file}, &out, &errs)
 	return code, out.String(), errs.String()
@@ -77,6 +78,9 @@ func TestRun(t *testing.T) {
 		{"a hash the database does not have", "", "example.com/only-go.mod v1.0.0 " + good + "\n", 1, "1 missing"},
 		{"a private module", "corp.example/*", "corp.example/x v1.0.0 " + good + "\nexample.com/a v1.0.0 " + good + "\n", 0, "1 match, 0 mismatch, 0 missing, 0 unknown, 1 private"},
 		{"a hash of an unknown kind", "", "example.com/a v1.0.0 h2:abc\n", 1, `ignores: "h2:abc"`},
+		{"a private module with a hash of an unknown kind", "corp.example", "corp.example/x v1.0.0 h2:abc\n", 0, "1 private"},
+		{"the hash of an empty go.mod", "", "example.com/a v1.0.0/go.mod h1:G7mAYYxgmS0lVkHyy2hEOLQCFB0DlQFTMLWggykrydY=\n", 1, "1 unknown"},
+		{"a Go toolchain is never private", "golang.org", "golang.org/toolchain v0.0.1-go1.99.0.linux-amd64 " + good + "\n", 1, "1 missing"},
 		{"an upper-case path", "", "example.com/BurntSushi/toml v1.0.0 " + good + "\n", 0, "1 match"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -97,10 +101,10 @@ func TestMismatchShowsBothHashes(t *testing.T) {
 
 func TestPrivateNamesAreNotSent(t *testing.T) {
 	var sent atomic.Int32
-	db := serve(t, func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { sent.Add(1); next.ServeHTTP(w, r) })
-	})
-	check(t, db, "corp.example", "corp.example/secret v1.0.0 "+good+"\n")
+	db := serve(t, count(&sent))
+	if code, out, errs := check(t, db, "corp.example", "corp.example/secret v1.0.0 "+good+"\n"); code != 0 {
+		t.Errorf("exit %d\n%s%s", code, out, errs)
+	}
 	if sent.Load() != 0 {
 		t.Errorf("%d requests for a private module", sent.Load())
 	}
@@ -109,8 +113,8 @@ func TestPrivateNamesAreNotSent(t *testing.T) {
 func TestSeveralFiles(t *testing.T) {
 	dir := t.TempDir()
 	ok, bad := filepath.Join(dir, "a.sum"), filepath.Join(dir, "b.sum")
-	os.WriteFile(ok, []byte("example.com/a v1.0.0 "+good+"\n"), 0o600)
-	os.WriteFile(bad, []byte("example.com/a v1.0.0 "+other+"\n"), 0o600)
+	write(t, ok, "example.com/a v1.0.0 "+good+"\n")
+	write(t, bad, "example.com/a v1.0.0 "+other+"\n")
 	var out bytes.Buffer
 	if code := run(serve(t, nil), "", []string{bad, ok}, &out, &out); code != 1 || !strings.Contains(out.String(), "a.sum: 1 lines, 1 match") {
 		t.Errorf("exit %d\n%s", code, out.String())
@@ -126,7 +130,9 @@ func TestCannotTell(t *testing.T) {
 		}
 	}
 	stranger := serve(t, nil)
-	stranger.key = serve(t, nil).key
+	stranger.keys = serve(t, nil).keys
+	unsigned := serve(t, nil)
+	unsigned.keys = append(unsigned.keys, stranger.keys...)
 
 	for _, c := range []struct {
 		name  string
@@ -134,9 +140,28 @@ func TestCannotTell(t *testing.T) {
 		gosum string
 		want  string
 	}{
-		{"the server is down", serve(t, always(http.StatusBadGateway)), line, "502"},
-		{"the server refuses", serve(t, always(http.StatusForbidden)), line, "403"},
+		{"the server is down", serve(t, always(http.StatusBadGateway)), line, "502 Bad Gateway"},
+		{"the server refuses", serve(t, always(http.StatusForbidden)), line, "403 Forbidden"},
+		{"the proof is not there", serve(t, func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasPrefix(r.URL.Path, "/tile/") {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				next.ServeHTTP(w, r)
+			})
+		}), line, "404 Not Found"},
 		{"another key signed the answers", stranger, line, "note"},
+		{"one of the two signatures is not there", unsigned, line, "no verifiable signatures"},
+		{"an error that says it is missing", serve(t, func(http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				conn, _, err := http.NewResponseController(w).Hijack()
+				if err == nil {
+					fmt.Fprint(conn, "HTTP/1.1 403 not in the checksum database\r\nContent-Length: 0\r\n\r\n")
+					conn.Close()
+				}
+			})
+		}), line, "403 not in"},
 		{"the hash in the answer was changed", serve(t, func(next http.Handler) http.Handler { return replace(next, good, other) }), line, "authenticate"},
 		{"too few fields", serve(t, nil), "example.com/a v1.0.0\n", "line 1 has 2 fields"},
 		{"too many fields", serve(t, nil), "example.com/a v1.0.0 " + good + " x\n", "line 1 has 4 fields"},
@@ -151,6 +176,77 @@ func TestCannotTell(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOutageStopsEarly(t *testing.T) {
+	var sent atomic.Int32
+	db := serve(t, func(http.Handler) http.Handler {
+		return count(&sent)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) }))
+	})
+	var gosum strings.Builder
+	for i := range 500 {
+		fmt.Fprintf(&gosum, "example.com/m%d v1.0.0 %s\n", i, good)
+	}
+	code, _, errs := check(t, db, "", gosum.String())
+	if code != 2 || sent.Load() > 100 || strings.Count(errs, "\n") != 2 {
+		t.Errorf("exit %d after %d requests\n%s", code, sent.Load(), errs)
+	}
+}
+
+func TestParseSettings(t *testing.T) {
+	for _, c := range []struct{ out, private, host string }{
+		{"\n\nsum.golang.org\n", ",", "sum.golang.org"},
+		{"corp.example/*\r\nexample.org\r\nsum.golang.google.cn\r\n", "corp.example/*,example.org", "sum.golang.google.cn"},
+		{"\n\noff\n", "", ""},
+		{"\n\nsum.golang.org https://proxy.example\n", "", ""},
+		{"", "", ""},
+	} {
+		private, host, err := parseSettings(c.out)
+		if private != c.private || host != c.host || (err == nil) != (c.host != "") {
+			t.Errorf("%q: %q, %q, %v", c.out, private, host, err)
+		}
+	}
+}
+
+// testdata/latest is what sum.golang.org answered on 2026-12-24. It is signed with both of Go's keys.
+func TestRealSignatures(t *testing.T) {
+	tree, err := os.ReadFile("testdata/latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := &database{keys: sumGolangOrgKeys}
+	if err := db.checkTree(tree); err != nil {
+		t.Error(err)
+	}
+	lines := strings.SplitAfter(string(tree), "\n")
+	for _, i := range []int{4, 5} {
+		if err := db.checkTree([]byte(strings.Join(slices.Delete(slices.Clone(lines), i, i+1), ""))); err == nil {
+			t.Errorf("accepted without line %d: %q", i+1, lines[i])
+		}
+	}
+}
+
+func TestServerTextIsPlain(t *testing.T) {
+	if got, want := plain("a\x1b[2J\n::error::b ##[add-mask]c\r\n"), "a?[2J\n| ::error::b ## [add-mask]c"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+// Several jobs on one machine can share the cache folder.
+func TestRunsAtTheSameTime(t *testing.T) {
+	db := serve(t, nil)
+	var group sync.WaitGroup
+	for run := range 8 {
+		group.Go(func() {
+			for i := range 10 {
+				one := &database{url: db.url, keys: db.keys, cache: db.cache}
+				if _, err := audit(one, "", []line{{1, fmt.Sprintf("example.com/m%d-%d", run, i), "v1.0.0", good}}); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	group.Wait()
 }
 
 func TestMissingFile(t *testing.T) {
@@ -193,9 +289,7 @@ func TestWriteConfigConflict(t *testing.T) {
 
 func TestSecondRunUsesTheCache(t *testing.T) {
 	var sent atomic.Int32
-	db := serve(t, func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { sent.Add(1); next.ServeHTTP(w, r) })
-	})
+	db := serve(t, count(&sent))
 	const gosum = "example.com/a v1.0.0 " + good + "\nexample.com/b v1.0.0 " + good + "\n"
 	check(t, db, "", gosum)
 	first := sent.Swap(0)
@@ -203,14 +297,32 @@ func TestSecondRunUsesTheCache(t *testing.T) {
 		t.Errorf("exit %d, %d requests, then %d\n%s%s", code, first, sent.Load(), out, errs)
 	}
 	// The cache is not trusted: a changed hash in it is an error, not a mismatch to blame on go.sum.
-	files, _ := filepath.Glob(filepath.Join(db.cache, "sum.test", "lookup", "example.com", "a@*"))
-	if len(files) != 1 {
-		t.Fatal(files)
+	files, err := filepath.Glob(filepath.Join(db.cache, "sum.test", "lookup", "example.com", "a@*"))
+	if err != nil || len(files) != 1 {
+		t.Fatal(files, err)
 	}
-	data, _ := os.ReadFile(files[0])
-	os.WriteFile(files[0], bytes.ReplaceAll(data, []byte(good), []byte(other)), 0o600)
+	data, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, files[0], strings.ReplaceAll(string(data), good, other))
 	if code, out, _ := check(t, db, "", "example.com/a v1.0.0 "+other+"\n"); code != 2 {
 		t.Errorf("a changed cache: exit %d\n%s", code, out)
+	}
+}
+
+// What an older version kept, or someone put there, needs every signature too.
+func TestCacheNeedsEverySignature(t *testing.T) {
+	db := serve(t, nil)
+	if code, out, errs := check(t, db, "", "example.com/a v1.0.0 "+good+"\n"); code != 0 {
+		t.Fatal(code, out, errs)
+	}
+	db.keys = append(db.keys, serve(t, nil).keys...)
+	if _, err := db.ReadCache("sum.test/lookup/example.com/a@v1.0.0"); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Errorf("lookup: %v", err)
+	}
+	if data, err := db.ReadConfig("sum.test/latest"); err == nil {
+		t.Errorf("latest: %q", data)
 	}
 }
 
@@ -228,6 +340,19 @@ func TestAnotherHistoryIsCaught(t *testing.T) {
 	code, out, errs := check(t, two, "", "example.com/c v1.0.0 "+good+"\nexample.com/d v1.0.0 "+good+"\nexample.com/e v1.0.0 "+good+"\n")
 	if code != 2 || !strings.Contains(errs, "SECURITY ERROR") {
 		t.Errorf("exit %d\n%s%s", code, out, errs)
+	}
+}
+
+func count(n *atomic.Int32) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { n.Add(1); next.ServeHTTP(w, r) })
+	}
+}
+
+func write(t *testing.T, file, data string) {
+	t.Helper()
+	if err := os.WriteFile(file, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
 	}
 }
 
